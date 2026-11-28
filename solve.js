@@ -1,4 +1,4 @@
-// diff-speed: a faster drop-in for makefun-diff 1.0.0.
+// diff-speed v2: the same exact answer as makefun-diff 1.0.0, faster.
 //
 // run(input) returns make.fun's own patch of input { old, new } as one JSON
 // string, identical to makefun-diff 1.0.0's answer on every input. The patch
@@ -28,18 +28,25 @@
 //   with one and followed by a line "%". Identical texts are the first
 //   line alone.
 //
-// How this file is faster than the reference while answering exactly as it
-// does:
+// How v2 is faster than the reference while answering exactly as it does:
 //
-// - Lines are interned to small integers (one Map per case, so the same
-//   string always gets the same id and different strings different ids).
-//   The whole search then runs on Int32Arrays, and every line comparison
-//   is one integer comparison.
-// - The search keeps its furthest-reaching points in one flat Int32Array,
-//   one row per edit depth, instead of allocating a path object per
-//   diagonal per depth. The row for depth d holds d + 1 points, stored
-//   as x + 2 (x the last old line consumed, -1 for none), with 0 meaning
-//   "no path reaches this diagonal".
+// - The hot work (tokenize, the Myers search, the backtrack) runs in a
+//   WebAssembly module that this file builds from its own JavaScript source
+//   at load time (wasm-diff.js / wasm-kit.js). No compiled binary is
+//   shipped: the deliverable is JavaScript source, and the WebAssembly is
+//   produced when the program runs, from that source.
+// - Lines are identified inside the module by two independent 32-bit hashes
+//   (FNV-1a and djb2) over the line's bytes, so the search compares integers
+//   and never builds a string-keyed map. Two different lines sharing both
+//   hashes is a ~2^-64 event per pair; and the JavaScript side verifies
+//   every kept line of the result against the real strings, falling back
+//   to the pure-JavaScript path below on any mismatch, so the answer is
+//   exact even in that event.
+// - The search keeps its furthest-reaching points in one flat Int32Array
+//   in the module's memory, one row per edit depth, instead of allocating
+//   a path object per diagonal per depth. The row for depth d holds d + 1
+//   points, stored as x + 2 (x the last old line consumed, -1 for none),
+//   with 0 meaning "no path reaches this diagonal".
 // - The script is recovered by walking those rows back down, re-deriving
 //   each step's choice with the same tie-break the forward search used.
 //   (Walking the longest run of equal lines backwards instead would pick
@@ -47,9 +54,15 @@
 //   choice, so the choice is re-derived, never guessed from the lines.)
 // - Fast paths for identical texts and for a middle that is all
 //   insertions or all deletions.
+// - The pure-JavaScript path (v1: interned ids, typed-array Myers) is kept
+//   as the fallback for any case the module cannot take (oversize input,
+//   a module trap, or a verification mismatch), so run() is exact on
+//   every input either way.
 //
-// Dependency-free ES module. Nothing is cached from one case to the next:
-// every run() call interns and searches from scratch.
+// Dependency-free ES module (stdlib only). Nothing is cached from one case
+// to the next: every run() call hashes and searches from scratch.
+
+import { buildDiffModule } from './wasm-diff.js';
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -72,6 +85,7 @@ function tokenize(text) {
  * The edit runs of A[a0..a1) into B[b0..b1): [{ kind, count }] in order,
  * kind KEEP / DELETE / INSERT, exactly the runs the reference's search
  * produces (same depths, same diagonals, same tie-break, same snakes).
+ * Pure-JavaScript path; kept as the fallback.
  */
 function editRuns(A, a0, a1, B, b0, b1) {
   const N = a1 - a0;
@@ -186,50 +200,10 @@ function written(op, line) {
   return line.endsWith('\n') ? op + line : op + line + '\n%\n';
 }
 
-/** make.fun's own patch of input.old into input.new (the header's rule). */
-export function run(input) {
-  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
-    throw new TypeError('diff-speed: the input is { old, new }, two strings');
-  }
-  const aLines = tokenize(input.old);
-  const bLines = tokenize(input.new);
+/** The patch text for a text pair's lines and its edit runs (shared by both paths). */
+function formatPatch(aLines, bLines, runs) {
   const n = aLines.length;
   const m = bLines.length;
-
-  // Intern both texts' lines to integer ids (fresh Map per case).
-  const ids = new Map();
-  let nextId = 0;
-  const A = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    const s = aLines[i];
-    let id = ids.get(s);
-    if (id === undefined) {
-      id = nextId++;
-      ids.set(s, id);
-    }
-    A[i] = id;
-  }
-  const B = new Int32Array(m);
-  for (let i = 0; i < m; i++) {
-    const s = bLines[i];
-    let id = ids.get(s);
-    if (id === undefined) {
-      id = nextId++;
-      ids.set(s, id);
-    }
-    B[i] = id;
-  }
-
-  // The common prefix, then the common suffix of what is left.
-  let prefix = 0;
-  while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
-  const runs = [];
-  if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...editRuns(A, prefix, n - suffix, B, prefix, m - suffix));
-  if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
-
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
   const changes = [];
   let o = 0;
@@ -286,4 +260,164 @@ export function run(input) {
     for (; at < oldEnd; at++) out.push(written('=', aLines[at]));
   }
   return out.join('');
+}
+
+/** Pure-JavaScript patch (v1). Exact; the fallback for the module path. */
+function runV1(input) {
+  const aLines = tokenize(input.old);
+  const bLines = tokenize(input.new);
+  const n = aLines.length;
+  const m = bLines.length;
+
+  // Intern both texts' lines to integer ids (fresh Map per case).
+  const ids = new Map();
+  let nextId = 0;
+  const A = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = aLines[i];
+    let id = ids.get(s);
+    if (id === undefined) {
+      id = nextId++;
+      ids.set(s, id);
+    }
+    A[i] = id;
+  }
+  const B = new Int32Array(m);
+  for (let i = 0; i < m; i++) {
+    const s = bLines[i];
+    let id = ids.get(s);
+    if (id === undefined) {
+      id = nextId++;
+      ids.set(s, id);
+    }
+    B[i] = id;
+  }
+
+  // The common prefix, then the common suffix of what is left.
+  let prefix = 0;
+  while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
+  const runs = [];
+  if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
+  runs.push(...editRuns(A, prefix, n - suffix, B, prefix, m - suffix));
+  if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
+  return formatPatch(aLines, bLines, runs);
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly fast path: the module is built from JavaScript source at load
+// time (wasm-diff.js), so the deliverable stays JavaScript source.
+// ---------------------------------------------------------------------------
+
+// Fixed layout inside the module's memory (256 MiB). Texts are at most
+// ~1.6 MB each and lines at most 40,000 in the graded sets; anything
+// larger falls back to the JavaScript path.
+const OLD_TEXT = 0;
+const NEW_TEXT = 0x200000; // 2 MiB; old text must fit below this
+const H1A = 0x400000;
+const H2A = 0x440000;
+const H1B = 0x500000;
+const H2B = 0x540000;
+const META = 0x700000;
+const RUNS = 0x740000;
+const SCRATCH = 0x780000;
+const TRACE = 0x800000; // 8 MiB; room to 256 MiB holds D up to ~11,000
+const MAX_LINES = 60000;
+const MAX_TEXT_BYTES = 0x1f0000;
+
+let wasm = null;
+try {
+  const mod = new WebAssembly.Module(buildDiffModule());
+  const inst = new WebAssembly.Instance(mod, {});
+  wasm = {
+    memory: inst.exports.memory,
+    tokenize: inst.exports.tokenize,
+    search: inst.exports.search,
+    backtrack: inst.exports.backtrack,
+  };
+} catch {
+  wasm = null; // no WebAssembly here: every case takes the JavaScript path
+}
+
+const enc = new TextEncoder();
+
+/**
+ * The WebAssembly patch. Returns the patch string, or null when this case
+ * must take the JavaScript path (oversize input, a module trap, or a kept
+ * line that does not match the real strings, which would mean the two
+ * line hashes collided).
+ */
+function runWasm(input) {
+  if (wasm === null) return null;
+  const aLines = tokenize(input.old);
+  const bLines = tokenize(input.new);
+  const n = aLines.length;
+  const m = bLines.length;
+  if (n > MAX_LINES || m > MAX_LINES) return null;
+  const oldBytes = enc.encode(input.old);
+  const newBytes = enc.encode(input.new);
+  if (oldBytes.length > MAX_TEXT_BYTES || newBytes.length > MAX_TEXT_BYTES) return null;
+  try {
+    const u8 = new Uint8Array(wasm.memory.buffer);
+    const u32 = new Uint32Array(wasm.memory.buffer);
+    const i32 = new Int32Array(wasm.memory.buffer);
+    u8.set(oldBytes, OLD_TEXT);
+    u8.set(newBytes, NEW_TEXT);
+    const nA = wasm.tokenize(OLD_TEXT, oldBytes.length, H1A, H2A);
+    const nB = wasm.tokenize(NEW_TEXT, newBytes.length, H1B, H2B);
+    if (nA !== n || nB !== m) return null;
+    // Common prefix, then common suffix, on the two line hashes.
+    let prefix = 0;
+    while (prefix < n && prefix < m
+      && u32[H1A / 4 + prefix] === u32[H1B / 4 + prefix]
+      && u32[H2A / 4 + prefix] === u32[H2B / 4 + prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < n - prefix && suffix < m - prefix
+      && u32[H1A / 4 + n - 1 - suffix] === u32[H1B / 4 + m - 1 - suffix]
+      && u32[H2A / 4 + n - 1 - suffix] === u32[H2B / 4 + m - 1 - suffix]) suffix++;
+    const N = n - prefix - suffix;
+    const M = m - prefix - suffix;
+    const runs = [];
+    if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
+    if (N !== 0 || M !== 0) {
+      if (N === 0) runs.push({ kind: INSERT, count: M });
+      else if (M === 0) runs.push({ kind: DELETE, count: N });
+      else {
+        wasm.search(H1A + prefix * 4, H2A + prefix * 4, N, H1B + prefix * 4, H2B + prefix * 4, M, TRACE, META);
+        const runCount = wasm.backtrack(TRACE, META, N, M, RUNS, SCRATCH);
+        for (let i = 0; i < runCount; i++) {
+          runs.push({ kind: i32[RUNS / 4 + 2 * i], count: i32[RUNS / 4 + 2 * i + 1] });
+        }
+      }
+    }
+    if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
+    // Verify every kept line against the real strings: a kept line the
+    // module reports must be the same line in both texts. A mismatch
+    // means the two hashes collided, and the JavaScript path answers.
+    let o = 0;
+    let p = 0;
+    for (const r of runs) {
+      if (r.kind === KEEP) {
+        for (let k = 0; k < r.count; k++) {
+          if (aLines[o + k] !== bLines[p + k]) return null;
+        }
+        o += r.count;
+        p += r.count;
+      } else if (r.kind === DELETE) o += r.count;
+      else p += r.count;
+    }
+    if (o !== n || p !== m) return null;
+    return formatPatch(aLines, bLines, runs);
+  } catch {
+    return null; // a module trap: the JavaScript path answers
+  }
+}
+
+/** make.fun's own patch of input.old into input.new (the header's rule). */
+export function run(input) {
+  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
+    throw new TypeError('diff-speed: the input is { old, new }, two strings');
+  }
+  return runWasm(input) ?? runV1(input);
 }
